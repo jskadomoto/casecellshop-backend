@@ -104,8 +104,8 @@ Cada item desta lista vira uma linha na seção de limitações do README, com o
 
 Título e nada mais, uma linha, em inglês, no formato `tipo(escopo): descrição`, sem rodapé de atribuição. Um contexto por commit: se o diff mistura duas preocupações, são dois commits.
 
-Tipos: `feat`, `fix`, `refactor`, `test`, `docs`, `chore`.
-Escopos: `checkout`, `stock`, `cache`, `queue`, `worker`, `http`, `obs`, `domain`, `docs`.
+Tipos: `feat`, `fix`, `refactor`, `test`, `docs`, `chore`, `build`.
+Escopos: `checkout`, `stock`, `cache`, `queue`, `worker`, `http`, `obs`, `domain`, `docs`, `build`.
 
 ## Pronto quando
 
