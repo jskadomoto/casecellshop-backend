@@ -3,6 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "keywords": [],
+  "author": "Jones Kadomoto",
+  "license": "ISC",
   "scripts": {
     "dev": "tsx watch src/main.ts",
     "build": "tsc",
