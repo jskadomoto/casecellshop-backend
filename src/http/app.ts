@@ -4,6 +4,7 @@ import type { DestinationStream } from 'pino'
 import swagger from '@fastify/swagger'
 import swaggerUi from '@fastify/swagger-ui'
 import { createOrderProcessor } from '../app/process-order.js'
+import { createCache } from '../cache/get-or-set.js'
 import type { Container } from '../container.js'
 import { registerCorrelation, resolveCorrelationId } from '../obs/correlation.js'
 import { buildLogger } from '../obs/logger.js'
@@ -13,6 +14,7 @@ import { registerProblemHandlers } from './problem.js'
 import { registerCheckoutRoute } from './routes/checkout.js'
 import { registerHealthRoute } from './routes/health.js'
 import { registerOrdersRoute } from './routes/orders.js'
+import { registerProductsRoute } from './routes/products.js'
 import { registerTestConfigRoute } from './routes/test-config.js'
 import { registerTestRoutes } from './routes/test.js'
 
@@ -51,6 +53,17 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     outboxPending: () => container.stores.outbox.unpublished(Number.MAX_SAFE_INTEGER).length,
   })
   registerMetrics(app, metrics)
+
+  const cache = createCache({
+    clock: container.clock,
+    log: logger,
+    metrics: {
+      hits: metrics.cacheHits,
+      misses: metrics.cacheMisses,
+      staleServed: metrics.cacheStaleServed,
+      ageSeconds: metrics.cacheAgeSeconds,
+    },
+  })
 
   const processor = createOrderProcessor({
     stores: container.stores,
@@ -118,6 +131,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   await app.register(swaggerUi, { routePrefix: '/docs' })
 
   registerHealthRoute(app)
+  registerProductsRoute(app, container, cache)
   registerCheckoutRoute(app, container, metrics)
   registerOrdersRoute(app, container)
   // A guarda de produção da rota de config do ERP mora dentro dela mesma.

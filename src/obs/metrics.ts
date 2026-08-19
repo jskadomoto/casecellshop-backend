@@ -14,6 +14,10 @@ export interface Metrics {
   checkoutRequests: Counter<'outcome'>
   erpCalls: Counter<'outcome'>
   ordersProcessed: Counter<'result'>
+  cacheHits: Counter<'key_type'>
+  cacheMisses: Counter<'key_type'>
+  cacheStaleServed: Counter<string>
+  cacheAgeSeconds: Histogram<'key_type'>
 }
 
 // Registry próprio, nunca o global: dois apps no mesmo processo (dois arquivos de
@@ -47,6 +51,30 @@ export function buildMetrics(sources: MetricsSources): Metrics {
     labelNames: ['result'],
     registers: [registry],
   })
+  const cacheHits = new Counter({
+    name: 'cache_hits_total',
+    help: 'Cache hits by key type',
+    labelNames: ['key_type'],
+    registers: [registry],
+  })
+  const cacheMisses = new Counter({
+    name: 'cache_misses_total',
+    help: 'Cache loader executions by key type',
+    labelNames: ['key_type'],
+    registers: [registry],
+  })
+  const cacheStaleServed = new Counter({
+    name: 'cache_stale_served_total',
+    help: 'Times a stale value was served because the loader failed',
+    registers: [registry],
+  })
+  const cacheAgeSeconds = new Histogram({
+    name: 'cache_age_seconds',
+    help: 'Real age of served cache values in seconds',
+    labelNames: ['key_type'],
+    buckets: [1, 5, 15, 30, 60, 120, 300, 600, 1800],
+    registers: [registry],
+  })
   new Gauge({
     name: 'queue_depth',
     help: 'Messages ready for delivery (scheduled backoff excluded)',
@@ -71,7 +99,17 @@ export function buildMetrics(sources: MetricsSources): Metrics {
       this.set(sources.outboxPending())
     },
   })
-  return { registry, httpRequestDuration, checkoutRequests, erpCalls, ordersProcessed }
+  return {
+    registry,
+    httpRequestDuration,
+    checkoutRequests,
+    erpCalls,
+    ordersProcessed,
+    cacheHits,
+    cacheMisses,
+    cacheStaleServed,
+    cacheAgeSeconds,
+  }
 }
 
 export function registerMetrics(app: FastifyInstance, metrics: Metrics): void {

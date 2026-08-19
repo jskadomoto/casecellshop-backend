@@ -41,6 +41,10 @@ describe('GET /metrics', () => {
     expect(res.body).toMatch(/^queue_depth 0$/m)
     expect(res.body).toMatch(/^dlq_depth 0$/m)
     expect(res.body).toMatch(/^outbox_pending 0$/m)
+    expect(res.body).toContain('# TYPE cache_hits_total counter')
+    expect(res.body).toContain('# TYPE cache_misses_total counter')
+    expect(res.body).toContain('# TYPE cache_stale_served_total counter')
+    expect(res.body).toContain('# TYPE cache_age_seconds histogram')
   })
 
   it('never labels a series with the resolved path', async () => {

@@ -11,13 +11,14 @@ npm run typecheck            # tsc --noEmit
 npm run build && npm start   # build para dist/ e execução
 ```
 
-Endpoints: `POST /checkout`, `GET /orders/:orderId/status`, `GET /health`, `GET /metrics`, `GET /docs` (OpenAPI em `/docs/json`). Fora de produção existem também `POST /_test/erp-config`, que ajusta latência e taxa de falha do ERP fake em runtime, e `GET /_test/boom`, `GET /_test/boom-string`, `GET /_test/app-error` e `POST /_test/echo`, usados pelos testes de contrato de erro.
+Endpoints: `GET /products`, `POST /checkout`, `GET /orders/:orderId/status`, `GET /health`, `GET /metrics`, `GET /docs` (OpenAPI em `/docs/json`). Fora de produção existem também `POST /_test/erp-config`, que ajusta latência e taxa de falha do ERP fake em runtime, e `GET /_test/boom`, `GET /_test/boom-string`, `GET /_test/app-error` e `POST /_test/echo`, usados pelos testes de contrato de erro.
 
 ## Fatias
 
 - **Fundação:** app Fastify com `correlationId` por requisição em `AsyncLocalStorage`, log NDJSON estruturado com pino, erros em `application/problem+json`, métricas prom-client em registry próprio exposto em `/metrics`, e OpenAPI gerado dos próprios schemas das rotas.
 - **Checkout e pedidos:** domínio puro (estoque, reserva, pedido com tabela de transições), caso de uso síncrono de checkout com idempotência e outbox, e a camada HTTP traduzindo outcome em status.
 - **Fila e worker:** outbox → relay → fila em processo → worker com retry/backoff, DLQ e compensação; ERP fake com latência e taxa de falha configuráveis em runtime via `POST /_test/erp-config`.
+- **Vitrine e cache:** `GET /products` paginado servindo a faixa de disponibilidade (nunca a contagem), atrás de um `getOrSet` com single-flight, jitter de TTL, idade real medida em `cache_age_seconds` e fallback stale quando o loader falha.
 
 ## Decisões e trade-offs
 
@@ -37,6 +38,9 @@ Endpoints: `POST /checkout`, `GET /orders/:orderId/status`, `GET /health`, `GET 
 - `queue_depth` mede só o que está pronto para entrega (`readyDepth`): mensagem em backoff agendado não é acúmulo e não deve disparar alerta. `outbox_pending` vigia o que o relay ainda não publicou, para excedente do lote não acumular em silêncio.
 - Nos testes o app sobe com `startWorker: false` e os próprios testes dirigem `relayOutbox` e `drain` com clock fake; os `setInterval` reais existem só no processo de verdade e morrem no `onClose`.
 - A guarda de produção de `POST /_test/erp-config` mora dentro do próprio `registerTestConfigRoute`, não em quem o chama: registrar essa rota em produção deixaria qualquer requisição derrubar o ERP.
+- Em `/products`, preço, catálogo e disponibilidade compartilham um TTL único de minutos e a mesma entrada de cache, por simplicidade. Em produção seriam TTLs diferentes: preço/catálogo mudam raramente (minutos); disponibilidade muda a cada venda (segundos) — e a faixa existe justamente para o TTL curto acertar quase sempre.
+- `cache_misses_total` conta execuções do loader: as chamadas coalescidas pelo single-flight não incrementam nada, então `hits/(hits+misses)` reflete o custo real no backend, não o número de requisições.
+- No fallback stale, o cache relê a entrada depois da falha do loader em vez de usar a capturada antes dele: `invalidate` durante loader em voo vence o stale, senão o cache reintroduziria o dado que mandaram apagar. E o stale servido continua expirado — regravá-lo com TTL novo mascararia a degradação indefinidamente.
 
 ## Limitações (fora de escopo, com o equivalente de produção)
 
