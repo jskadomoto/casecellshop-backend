@@ -39,15 +39,32 @@ export function problemResponses(
   return responses
 }
 
+export interface FieldError {
+  field: string
+  message: string
+}
+
+export interface AppErrorOptions {
+  type?: string
+  detail?: string
+  errors?: FieldError[]
+}
+
 export class AppError extends Error {
-  constructor(
-    readonly status: number,
-    readonly title: string,
-    readonly detail?: string,
-    readonly type: string = 'about:blank',
-  ) {
-    super(detail ?? title)
+  readonly status: number
+  readonly title: string
+  readonly type: string
+  readonly detail?: string
+  readonly errors?: FieldError[]
+
+  constructor(status: number, title: string, options: AppErrorOptions = {}) {
+    super(options.detail ?? title)
     this.name = 'AppError'
+    this.status = status
+    this.title = title
+    this.type = options.type ?? 'about:blank'
+    this.detail = options.detail
+    this.errors = options.errors
   }
 }
 
@@ -57,7 +74,7 @@ interface ProblemBody {
   status: number
   detail?: string
   correlationId: string
-  errors?: Array<{ field: string; message: string }>
+  errors?: FieldError[]
 }
 
 function sendProblem(reply: FastifyReply, body: ProblemBody): void {
@@ -103,6 +120,7 @@ export function registerProblemHandlers(app: FastifyInstance): void {
         status: error.status,
         detail: error.detail,
         correlationId: request.id,
+        ...(error.errors === undefined ? {} : { errors: error.errors }),
       })
       return
     }

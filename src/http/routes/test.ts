@@ -97,12 +97,10 @@ export function registerTestRoutes(app: FastifyInstance): void {
       },
     },
     async () => {
-      throw new AppError(
-        409,
-        'Conflict',
-        'simulated business conflict',
-        'https://casecellshop.dev/problems/conflict',
-      )
+      throw new AppError(409, 'Conflict', {
+        detail: 'simulated business conflict',
+        type: 'https://casecellshop.dev/problems/conflict',
+      })
     },
   )
 

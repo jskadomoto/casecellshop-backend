@@ -147,9 +147,21 @@ describe('AppError', () => {
   })
 
   it('uses detail as message and keeps the given type uri', () => {
-    const err = new AppError(409, 'Conflict', 'duplicate key', 'https://x.dev/problems/conflict')
+    const err = new AppError(409, 'Conflict', {
+      detail: 'duplicate key',
+      type: 'https://x.dev/problems/conflict',
+    })
     expect(err.message).toBe('duplicate key')
     expect(err.detail).toBe('duplicate key')
     expect(err.type).toBe('https://x.dev/problems/conflict')
+    expect(err.errors).toBeUndefined()
+  })
+
+  it('carries field errors when given', () => {
+    const err = new AppError(422, 'Unprocessable Entity', {
+      errors: [{ field: 'items', message: 'unknown sku' }],
+    })
+    expect(err.errors).toEqual([{ field: 'items', message: 'unknown sku' }])
+    expect(err.message).toBe('Unprocessable Entity')
   })
 })
