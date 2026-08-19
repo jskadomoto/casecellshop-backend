@@ -1,6 +1,7 @@
 import type { FastifyInstance } from 'fastify'
 import { checkout } from '../../app/checkout.js'
 import type { Container } from '../../container.js'
+import type { Metrics } from '../../obs/metrics.js'
 import { AppError, problemResponses } from '../problem.js'
 
 interface CheckoutBody {
@@ -51,7 +52,11 @@ const CHECKOUT_ACCEPTED_SCHEMA = {
   additionalProperties: false,
 }
 
-export function registerCheckoutRoute(app: FastifyInstance, container: Container): void {
+export function registerCheckoutRoute(
+  app: FastifyInstance,
+  container: Container,
+  metrics: Pick<Metrics, 'checkoutRequests'>,
+): void {
   app.post<{ Body: CheckoutBody; Headers: { 'idempotency-key': string } }>(
     '/checkout',
     {
@@ -76,6 +81,8 @@ export function registerCheckoutRoute(app: FastifyInstance, container: Container
           correlationId: request.id,
         },
       )
+
+      metrics.checkoutRequests.inc({ outcome: outcome.kind.toLowerCase() })
 
       switch (outcome.kind) {
         case 'ACCEPTED':

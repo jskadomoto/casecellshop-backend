@@ -1,7 +1,8 @@
-import { buildContainer } from './container.js'
 import { buildApp } from './http/app.js'
 
-const app = await buildApp({ container: buildContainer() })
+// O container default do buildApp liga o onHandlerError da fila ao logger do
+// app; um container montado aqui fora perderia esse gancho.
+const app = await buildApp()
 
 function shutdown(signal: NodeJS.Signals): void {
   app.log.info({ signal }, 'shutting down')

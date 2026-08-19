@@ -25,7 +25,14 @@ export async function buildTestApp(container: Container = buildContainer()): Pro
       callback()
     },
   })
-  const app = await buildApp({ container, loggerDestination: destination, enableTestRoutes: true })
+  // startWorker false: os testes dirigem relay e drain à mão, com clock fake,
+  // em vez de esperar setInterval real.
+  const app = await buildApp({
+    container,
+    loggerDestination: destination,
+    enableTestRoutes: true,
+    startWorker: false,
+  })
   const logLines = (): Array<Record<string, unknown>> =>
     captured
       .split('\n')

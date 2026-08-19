@@ -33,6 +33,16 @@ describe('GET /metrics', () => {
     )
   })
 
+  it('exposes the business counters and the depth gauges', async () => {
+    const res = await ctx.app.inject({ method: 'GET', url: '/metrics' })
+    expect(res.body).toContain('# TYPE checkout_requests_total counter')
+    expect(res.body).toContain('# TYPE erp_calls_total counter')
+    expect(res.body).toContain('# TYPE orders_processed_total counter')
+    expect(res.body).toMatch(/^queue_depth 0$/m)
+    expect(res.body).toMatch(/^dlq_depth 0$/m)
+    expect(res.body).toMatch(/^outbox_pending 0$/m)
+  })
+
   it('never labels a series with the resolved path', async () => {
     await ctx.app.inject({ method: 'GET', url: '/health?sku=CASE-123' })
     const res = await ctx.app.inject({ method: 'GET', url: '/metrics' })

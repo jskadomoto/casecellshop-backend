@@ -11,11 +11,13 @@ npm run typecheck            # tsc --noEmit
 npm run build && npm start   # build para dist/ e execução
 ```
 
-Endpoints desta fatia: `GET /health`, `GET /metrics`, `GET /docs` (OpenAPI em `/docs/json`). Fora de produção existem também `GET /_test/boom`, `GET /_test/boom-string`, `GET /_test/app-error` e `POST /_test/echo`, usados pelos testes de contrato de erro.
+Endpoints: `POST /checkout`, `GET /orders/:orderId/status`, `GET /health`, `GET /metrics`, `GET /docs` (OpenAPI em `/docs/json`). Fora de produção existem também `POST /_test/erp-config`, que ajusta latência e taxa de falha do ERP fake em runtime, e `GET /_test/boom`, `GET /_test/boom-string`, `GET /_test/app-error` e `POST /_test/echo`, usados pelos testes de contrato de erro.
 
 ## Fatias
 
-- **Fundação (esta):** app Fastify com `correlationId` por requisição em `AsyncLocalStorage`, log NDJSON estruturado com pino, erros em `application/problem+json`, métricas prom-client em registry próprio exposto em `/metrics`, e OpenAPI gerado dos próprios schemas das rotas.
+- **Fundação:** app Fastify com `correlationId` por requisição em `AsyncLocalStorage`, log NDJSON estruturado com pino, erros em `application/problem+json`, métricas prom-client em registry próprio exposto em `/metrics`, e OpenAPI gerado dos próprios schemas das rotas.
+- **Checkout e pedidos:** domínio puro (estoque, reserva, pedido com tabela de transições), caso de uso síncrono de checkout com idempotência e outbox, e a camada HTTP traduzindo outcome em status.
+- **Fila e worker:** outbox → relay → fila em processo → worker com retry/backoff, DLQ e compensação; ERP fake com latência e taxa de falha configuráveis em runtime via `POST /_test/erp-config`.
 
 ## Decisões e trade-offs
 
@@ -29,6 +31,12 @@ Endpoints desta fatia: `GET /health`, `GET /metrics`, `GET /docs` (OpenAPI em `/
 - A tradução de outcome de domínio em status HTTP acontece só na rota de checkout: o caso de uso devolve um union (`ACCEPTED`, `REPLAY`, `PAYLOAD_MISMATCH`, `UNKNOWN_SKU`, `NO_STOCK`) e não conhece HTTP. Cada erro tem `type` próprio em `https://casecellshop.dev/problems/*`.
 - `AppDeps.container` é opcional com default `buildContainer()`: `buildApp()` sem deps continua válido para dev e para os testes de gating; `main.ts` passa o container explicitamente.
 - SKU duplicado em `items` é 422 com type próprio, não soma implícita: duplicata é payload malformado do cliente, e somar em silêncio mascararia o bug de quem monta o carrinho — a intenção legítima se expressa num item só com qty maior. Ainda assim a validação opera sobre o agregado por SKU, então a garantia all-or-nothing do estoque não depende desse check de contrato.
+- Dedup do worker por `eventId:tentativa`: dedup só por `eventId` bloquearia o próprio retry agendado, que é entrega nova legítima. O `Set` de dedup cresce sem limite; em produção seria uma tabela com TTL ou um cache com limite — num processo de vida curta como este PoC, o crescimento é irrelevante.
+- Orçamento total de retry = metade do `RESERVATION_TTL_MS`, derivado da constante (nunca escrito à parte): o backoff exponencial d + 2d cabe inteiro no orçamento, então o sweeper nunca libera estoque de pedido ainda em faturamento.
+- O ERP fake devolve `Result` tipado em vez de lançar, com `random` e `sleep` injetáveis e um único roll por chamada com faixas contíguas: o worker trata os dois sabores de falha exaustivamente e os testes são determinísticos, sem esperar relógio de parede.
+- `queue_depth` mede só o que está pronto para entrega (`readyDepth`): mensagem em backoff agendado não é acúmulo e não deve disparar alerta. `outbox_pending` vigia o que o relay ainda não publicou, para excedente do lote não acumular em silêncio.
+- Nos testes o app sobe com `startWorker: false` e os próprios testes dirigem `relayOutbox` e `drain` com clock fake; os `setInterval` reais existem só no processo de verdade e morrem no `onClose`.
+- A guarda de produção de `POST /_test/erp-config` mora dentro do próprio `registerTestConfigRoute`, não em quem o chama: registrar essa rota em produção deixaria qualquer requisição derrubar o ERP.
 
 ## Limitações (fora de escopo, com o equivalente de produção)
 

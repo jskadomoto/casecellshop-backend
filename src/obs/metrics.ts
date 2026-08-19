@@ -1,14 +1,26 @@
-import { Histogram, Registry, collectDefaultMetrics } from 'prom-client'
+import { Counter, Gauge, Histogram, Registry, collectDefaultMetrics } from 'prom-client'
 import type { FastifyInstance } from 'fastify'
+
+// Fontes dos gauges de profundidade, lidas a cada scrape via collect().
+export interface MetricsSources {
+  queueDepth: () => number
+  dlqDepth: () => number
+  outboxPending: () => number
+}
 
 export interface Metrics {
   registry: Registry
   httpRequestDuration: Histogram<'method' | 'route' | 'status_class'>
+  checkoutRequests: Counter<'outcome'>
+  erpCalls: Counter<'outcome'>
+  ordersProcessed: Counter<'result'>
 }
 
 // Registry próprio, nunca o global: dois apps no mesmo processo (dois arquivos de
 // teste, por exemplo) colidiriam com métrica duplicada no registry compartilhado.
-export function buildMetrics(): Metrics {
+// Labels só de enums fixos (outcome, result): sku, orderId e customerId nunca
+// viram label, só campo de log — cardinalidade de métrica é finita por desenho.
+export function buildMetrics(sources: MetricsSources): Metrics {
   const registry = new Registry()
   collectDefaultMetrics({ register: registry })
   const httpRequestDuration = new Histogram({
@@ -17,7 +29,49 @@ export function buildMetrics(): Metrics {
     labelNames: ['method', 'route', 'status_class'],
     registers: [registry],
   })
-  return { registry, httpRequestDuration }
+  const checkoutRequests = new Counter({
+    name: 'checkout_requests_total',
+    help: 'Checkout requests by domain outcome',
+    labelNames: ['outcome'],
+    registers: [registry],
+  })
+  const erpCalls = new Counter({
+    name: 'erp_calls_total',
+    help: 'Fake ERP invoice calls by outcome',
+    labelNames: ['outcome'],
+    registers: [registry],
+  })
+  const ordersProcessed = new Counter({
+    name: 'orders_processed_total',
+    help: 'Worker deliveries processed by result',
+    labelNames: ['result'],
+    registers: [registry],
+  })
+  new Gauge({
+    name: 'queue_depth',
+    help: 'Messages ready for delivery (scheduled backoff excluded)',
+    registers: [registry],
+    collect() {
+      this.set(sources.queueDepth())
+    },
+  })
+  new Gauge({
+    name: 'dlq_depth',
+    help: 'Messages parked in the dead letter queue',
+    registers: [registry],
+    collect() {
+      this.set(sources.dlqDepth())
+    },
+  })
+  new Gauge({
+    name: 'outbox_pending',
+    help: 'Outbox events not yet relayed to the queue',
+    registers: [registry],
+    collect() {
+      this.set(sources.outboxPending())
+    },
+  })
+  return { registry, httpRequestDuration, checkoutRequests, erpCalls, ordersProcessed }
 }
 
 export function registerMetrics(app: FastifyInstance, metrics: Metrics): void {

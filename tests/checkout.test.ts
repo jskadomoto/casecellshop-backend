@@ -50,6 +50,9 @@ describe('POST /checkout', () => {
     const level = ctx.container.stores.stock.get('CASE-OK')
     expect(level?.reserved).toBe(3)
     expect(level && sellable(level)).toBe(7)
+
+    const metrics = await ctx.app.inject({ method: 'GET', url: '/metrics' })
+    expect(metrics.body).toMatch(/checkout_requests_total\{outcome="accepted"\} 1/)
   })
 
   it('the Location returned by checkout serves the order status', async () => {

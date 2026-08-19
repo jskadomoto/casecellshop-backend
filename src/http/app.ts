@@ -3,28 +3,49 @@ import type { FastifyBaseLogger, FastifyInstance } from 'fastify'
 import type { DestinationStream } from 'pino'
 import swagger from '@fastify/swagger'
 import swaggerUi from '@fastify/swagger-ui'
+import { createOrderProcessor } from '../app/process-order.js'
 import { buildContainer } from '../container.js'
 import type { Container } from '../container.js'
 import { registerCorrelation, resolveCorrelationId } from '../obs/correlation.js'
 import { buildLogger } from '../obs/logger.js'
 import { buildMetrics, registerMetrics } from '../obs/metrics.js'
+import { createQueue } from '../queue/index.js'
+import { relayOutbox } from '../queue/relay.js'
 import { registerProblemHandlers } from './problem.js'
 import { registerCheckoutRoute } from './routes/checkout.js'
 import { registerHealthRoute } from './routes/health.js'
 import { registerOrdersRoute } from './routes/orders.js'
+import { registerTestConfigRoute } from './routes/test-config.js'
 import { registerTestRoutes } from './routes/test.js'
+
+// Intervalos curtos: o relay separa gravação de publicação; o drain entrega ao
+// worker. Nos testes os dois são chamados à mão com clock fake (startWorker false).
+const RELAY_INTERVAL_MS = 50
+const WORKER_INTERVAL_MS = 50
 
 export interface AppDeps {
   container?: Container
   loggerDestination?: DestinationStream
   enableTestRoutes?: boolean
+  startWorker?: boolean
 }
 
 export async function buildApp(deps: AppDeps = {}): Promise<FastifyInstance> {
-  const container = deps.container ?? buildContainer()
   // Atribuição, não cast: se o Logger do pino deixar de satisfazer o contrato
   // do Fastify numa atualização, o typecheck quebra aqui em vez de em runtime.
   const logger: FastifyBaseLogger = buildLogger(deps.loggerDestination)
+  const container =
+    deps.container ??
+    buildContainer({
+      // Erro lançado pelo handler da fila é bug de programação, não falha de
+      // negócio: vai para o log e a drenagem continua nas mensagens seguintes.
+      queue: createQueue((envelope, error) => {
+        logger.error(
+          { err: error, eventId: envelope.eventId, correlationId: envelope.correlationId },
+          'queue handler threw',
+        )
+      }),
+    })
   const app: FastifyInstance = Fastify({
     loggerInstance: logger,
     genReqId: resolveCorrelationId,
@@ -35,7 +56,43 @@ export async function buildApp(deps: AppDeps = {}): Promise<FastifyInstance> {
 
   registerCorrelation(app)
   registerProblemHandlers(app)
-  registerMetrics(app, buildMetrics())
+  const metrics = buildMetrics({
+    queueDepth: () => container.queue.readyDepth(container.clock.nowMs()),
+    dlqDepth: () => container.dlq.depth(),
+    outboxPending: () => container.stores.outbox.unpublished(Number.MAX_SAFE_INTEGER).length,
+  })
+  registerMetrics(app, metrics)
+
+  const processor = createOrderProcessor({
+    stores: container.stores,
+    clock: container.clock,
+    erp: container.erp,
+    requeue: container.queue.publishDelayed,
+    dlq: container.dlq,
+    log: logger,
+    metrics: { erpCalls: metrics.erpCalls, ordersProcessed: metrics.ordersProcessed },
+  })
+  // O resultado do handle é para os testes e para as métricas; a fila só
+  // precisa do sinal de conclusão.
+  container.queue.subscribe(async (envelope) => {
+    await processor.handle(envelope)
+  })
+
+  if (deps.startWorker ?? true) {
+    const relayTimer = setInterval(() => {
+      const published = relayOutbox(container.stores, container.queue, container.clock.nowMs())
+      if (published > 0) logger.debug({ published }, 'outbox relayed')
+    }, RELAY_INTERVAL_MS)
+    const drainTimer = setInterval(() => {
+      void container.queue.drain(container.clock.nowMs())
+    }, WORKER_INTERVAL_MS)
+    // Sem isso os testes penduram com setInterval vivo depois do close.
+    app.addHook('onClose', (_instance, done) => {
+      clearInterval(relayTimer)
+      clearInterval(drainTimer)
+      done()
+    })
+  }
 
   app.addHook('onResponse', (request, reply, done) => {
     request.log.info(
@@ -63,8 +120,10 @@ export async function buildApp(deps: AppDeps = {}): Promise<FastifyInstance> {
   await app.register(swaggerUi, { routePrefix: '/docs' })
 
   registerHealthRoute(app)
-  registerCheckoutRoute(app, container)
+  registerCheckoutRoute(app, container, metrics)
   registerOrdersRoute(app, container)
+  // A guarda de produção da rota de config do ERP mora dentro dela mesma.
+  registerTestConfigRoute(app, container.erp)
   if (deps.enableTestRoutes ?? process.env.NODE_ENV !== 'production') {
     registerTestRoutes(app)
   }

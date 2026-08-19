@@ -29,6 +29,7 @@ describe('test-route gating', () => {
     vi.stubEnv('NODE_ENV', 'production')
     const app = await buildApp({ loggerDestination: devNull() })
     expect(app.hasRoute({ method: 'GET', url: '/_test/boom' })).toBe(false)
+    expect(app.hasRoute({ method: 'POST', url: '/_test/erp-config' })).toBe(false)
     expect(app.hasRoute({ method: 'GET', url: '/health' })).toBe(true)
     await app.close()
   })
@@ -36,6 +37,7 @@ describe('test-route gating', () => {
   it('defaults to enabled outside production, even with no deps at all', async () => {
     const app = await buildApp()
     expect(app.hasRoute({ method: 'GET', url: '/_test/boom' })).toBe(true)
+    expect(app.hasRoute({ method: 'POST', url: '/_test/erp-config' })).toBe(true)
     expect(app.hasRoute({ method: 'GET', url: '/health' })).toBe(true)
     await app.close()
   })
