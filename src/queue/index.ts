@@ -12,7 +12,10 @@ export type QueueHandler = (envelope: QueueEnvelope) => Promise<void> | void;
 export type Queue = {
   publish: (envelope: QueueEnvelope) => void;
   publishDelayed: (envelope: QueueEnvelope, notBeforeMs: number) => void;
-  subscribe: (handler: QueueHandler) => void;
+  subscribe: (
+    handler: QueueHandler,
+    onError?: (envelope: QueueEnvelope, error: unknown) => void,
+  ) => void;
   drain: (nowMs: number) => Promise<number>;
   depth: () => number;
   readyDepth: (nowMs: number) => number;
@@ -21,22 +24,24 @@ export type Queue = {
 // Fila em processo: array drenado por quem chama. Em produção um setInterval
 // chama drain; nos testes, drain é chamado à mão com clock fake. Erro lançado
 // pelo handler é bug de programação (falha de negócio o worker trata), então
-// vai para onHandlerError e a drenagem continua nas mensagens seguintes.
-export function createQueue(
-  onHandlerError?: (envelope: QueueEnvelope, error: unknown) => void,
-): Queue {
+// vai para o onError da inscrição e a drenagem continua nas mensagens
+// seguintes. O onError acompanha o handler porque tratar o erro é do assinante;
+// a fila em si não conhece log.
+export function createQueue(): Queue {
   type Slot = { envelope: QueueEnvelope; notBeforeMs: number };
   const items: Slot[] = [];
   let handler: QueueHandler | undefined;
+  let errorSink: ((envelope: QueueEnvelope, error: unknown) => void) | undefined;
 
   return {
     publish: (envelope) => void items.push({ envelope, notBeforeMs: 0 }),
     publishDelayed: (envelope, notBeforeMs) => void items.push({ envelope, notBeforeMs }),
-    subscribe: (nextHandler) => {
+    subscribe: (nextHandler, onError) => {
       if (handler !== undefined) {
         throw new Error("queue already has a subscriber");
       }
       handler = nextHandler;
+      errorSink = onError;
     },
     // depth é o total na fila; readyDepth só o que está pronto para entrega.
     // A métrica queue_depth usa readyDepth: mensagem em backoff agendado não é
@@ -58,7 +63,7 @@ export function createQueue(
         try {
           await handler(slot.envelope);
         } catch (error) {
-          onHandlerError?.(slot.envelope, error);
+          errorSink?.(slot.envelope, error);
         }
       }
       return ready.length;

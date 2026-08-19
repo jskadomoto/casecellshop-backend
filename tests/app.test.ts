@@ -1,5 +1,6 @@
 import { Writable } from 'node:stream'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { buildContainer } from '../src/container.js'
 import { buildApp } from '../src/http/app.js'
 import { buildTestApp } from './helpers.js'
 
@@ -17,7 +18,11 @@ describe('test-route gating', () => {
   })
 
   it('does not register /_test routes when explicitly disabled', async () => {
-    const app = await buildApp({ loggerDestination: devNull(), enableTestRoutes: false })
+    const app = await buildApp({
+      container: buildContainer(),
+      loggerDestination: devNull(),
+      enableTestRoutes: false,
+    })
     const res = await app.inject({ method: 'GET', url: '/_test/boom' })
     expect(res.statusCode).toBe(404)
     expect(res.headers['content-type']).toContain('application/problem+json')
@@ -27,15 +32,15 @@ describe('test-route gating', () => {
 
   it('defaults to disabled when NODE_ENV is production', async () => {
     vi.stubEnv('NODE_ENV', 'production')
-    const app = await buildApp({ loggerDestination: devNull() })
+    const app = await buildApp({ container: buildContainer(), loggerDestination: devNull() })
     expect(app.hasRoute({ method: 'GET', url: '/_test/boom' })).toBe(false)
     expect(app.hasRoute({ method: 'POST', url: '/_test/erp-config' })).toBe(false)
     expect(app.hasRoute({ method: 'GET', url: '/health' })).toBe(true)
     await app.close()
   })
 
-  it('defaults to enabled outside production, even with no deps at all', async () => {
-    const app = await buildApp()
+  it('defaults to enabled outside production when the flag is omitted', async () => {
+    const app = await buildApp({ container: buildContainer(), loggerDestination: devNull() })
     expect(app.hasRoute({ method: 'GET', url: '/_test/boom' })).toBe(true)
     expect(app.hasRoute({ method: 'POST', url: '/_test/erp-config' })).toBe(true)
     expect(app.hasRoute({ method: 'GET', url: '/health' })).toBe(true)

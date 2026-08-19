@@ -4,12 +4,10 @@ import type { DestinationStream } from 'pino'
 import swagger from '@fastify/swagger'
 import swaggerUi from '@fastify/swagger-ui'
 import { createOrderProcessor } from '../app/process-order.js'
-import { buildContainer } from '../container.js'
 import type { Container } from '../container.js'
 import { registerCorrelation, resolveCorrelationId } from '../obs/correlation.js'
 import { buildLogger } from '../obs/logger.js'
 import { buildMetrics, registerMetrics } from '../obs/metrics.js'
-import { createQueue } from '../queue/index.js'
 import { relayOutbox } from '../queue/relay.js'
 import { registerProblemHandlers } from './problem.js'
 import { registerCheckoutRoute } from './routes/checkout.js'
@@ -24,28 +22,19 @@ const RELAY_INTERVAL_MS = 50
 const WORKER_INTERVAL_MS = 50
 
 export interface AppDeps {
-  container?: Container
+  // Obrigatório: o composition root vive fora da camada HTTP, e produção e
+  // testes montam o app pelo MESMO caminho — buildApp({ container: buildContainer() }).
+  container: Container
   loggerDestination?: DestinationStream
   enableTestRoutes?: boolean
   startWorker?: boolean
 }
 
-export async function buildApp(deps: AppDeps = {}): Promise<FastifyInstance> {
+export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   // Atribuição, não cast: se o Logger do pino deixar de satisfazer o contrato
   // do Fastify numa atualização, o typecheck quebra aqui em vez de em runtime.
   const logger: FastifyBaseLogger = buildLogger(deps.loggerDestination)
-  const container =
-    deps.container ??
-    buildContainer({
-      // Erro lançado pelo handler da fila é bug de programação, não falha de
-      // negócio: vai para o log e a drenagem continua nas mensagens seguintes.
-      queue: createQueue((envelope, error) => {
-        logger.error(
-          { err: error, eventId: envelope.eventId, correlationId: envelope.correlationId },
-          'queue handler threw',
-        )
-      }),
-    })
+  const container = deps.container
   const app: FastifyInstance = Fastify({
     loggerInstance: logger,
     genReqId: resolveCorrelationId,
@@ -73,10 +62,19 @@ export async function buildApp(deps: AppDeps = {}): Promise<FastifyInstance> {
     metrics: { erpCalls: metrics.erpCalls, ordersProcessed: metrics.ordersProcessed },
   })
   // O resultado do handle é para os testes e para as métricas; a fila só
-  // precisa do sinal de conclusão.
-  container.queue.subscribe(async (envelope) => {
-    await processor.handle(envelope)
-  })
+  // precisa do sinal de conclusão. O onError da inscrição liga bug do handler
+  // ao log — falha de negócio o worker já trata por dentro.
+  container.queue.subscribe(
+    async (envelope) => {
+      await processor.handle(envelope)
+    },
+    (envelope, error) => {
+      logger.error(
+        { eventId: envelope.eventId, correlationId: envelope.correlationId, err: error },
+        'queue handler threw',
+      )
+    },
+  )
 
   if (deps.startWorker ?? true) {
     const relayTimer = setInterval(() => {

@@ -51,14 +51,17 @@ describe('queue', () => {
     expect(delivered).toEqual(['now', 'later'])
   })
 
-  it('a throwing handler poisons only its own message and reaches onHandlerError', async () => {
+  it('a throwing handler poisons only its own message and reaches the subscribe onError', async () => {
     const failures: Array<{ envelope: QueueEnvelope; error: unknown }> = []
-    const queue = createQueue((env, error) => void failures.push({ envelope: env, error }))
+    const queue = createQueue()
     const delivered: string[] = []
-    queue.subscribe((env) => {
-      if (env.eventId === 'poison') throw new Error('handler bug')
-      delivered.push(env.eventId)
-    })
+    queue.subscribe(
+      (env) => {
+        if (env.eventId === 'poison') throw new Error('handler bug')
+        delivered.push(env.eventId)
+      },
+      (env, error) => void failures.push({ envelope: env, error }),
+    )
 
     queue.publish(envelope('fine-1'))
     queue.publish(envelope('poison'))
@@ -72,7 +75,7 @@ describe('queue', () => {
     expect(queue.depth()).toBe(0)
   })
 
-  it('without onHandlerError a mid-batch exception still does not abort the rest', async () => {
+  it('without onError a mid-batch exception still does not abort the rest', async () => {
     const queue = createQueue()
     const delivered: string[] = []
     queue.subscribe((env) => {
