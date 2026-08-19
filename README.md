@@ -2,6 +2,8 @@
 
 Prova de conceito executável das decisões de arquitetura que endereçam três problemas de produção da CaseCellShop: vitrine lenta (leitura batendo no ERP a cada acesso), overselling no checkout e faturamento lento amarrando a resposta ao cliente. Não é um e-commerce e não pretende ser; o valor está na clareza do mecanismo.
 
+> Uso de IA: a implementação foi feita com Claude Code (Anthropic) - Opus 5 (1M), com as decisões de arquitetura tomadas por mim e revisão a cada fatia. O registro das interações, incluindo o que foi recusado e por quê, está em [PROMPTS.md](./PROMPTS.md).
+
 ## Como rodar
 
 ```bash
@@ -156,7 +158,112 @@ curl -s -X POST http://localhost:3000/_test/erp-config \
 {"latencyMs":0,"transientFailureRate":0,"permanentFailureRate":1}
 ```
 
-<!-- Seções conceituais (Concorrência, Idempotência, Outbox, Resiliência, Cache, Observabilidade) entram aqui, antes de Limitações. -->
+## Concorrência e consistência de estoque
+
+O problema do overselling não é falta de verificação, é a janela entre verificar e gravar. Um `SELECT` seguido de `INSERT` deixa um intervalo em que N requisições leem o mesmo valor e todas se consideram autorizadas. É TOCTOU clássico: o valor lido deixa de ser verdadeiro antes de ser usado.
+
+Vale ser preciso sobre o que o Node garante aqui, porque a resposta curta engana nos dois sentidos.
+
+Node não é single-threaded no sentido literal. A libuv mantém um thread pool que executa operações de I/O em paralelo, como sistema de arquivos, DNS, crypto e compressão, justamente para que uma leitura de disco não trave o processo inteiro. O que é single-threaded é a **execução de JavaScript**: as threads da libuv fazem o trabalho de I/O e devolvem o resultado, mas o callback que processa esse resultado sempre volta para a thread principal.
+
+É essa segunda parte que a solução usa. Como todo o meu código roda numa thread só, um bloco de JavaScript sem ponto de suspensão executa do início ao fim sem que nada se intercale. O event loop não tem por onde entrar.
+
+O `await` é exatamente esse ponto de entrada. Um `await` entre a leitura e a escrita devolve o controle ao event loop, que atende outra requisição no meio, e a corrida acontece igual a qualquer linguagem com threads.
+
+A exceção que quebraria a garantia é `worker_threads`, que executa JavaScript de verdade em paralelo. Estado compartilhado entre workers exigiria `Atomics` com `SharedArrayBuffer`, ou mover a coordenação para fora do processo. Este serviço roda em processo único, então a premissa vale, mas é premissa do desenho e não propriedade da linguagem.
+
+A função de checkout em `src/app/checkout.ts` faz dedup de idempotência, valida os itens, reserva o estoque, cria o pedido e grava o evento na outbox **sem nenhum `await` dentro dela**. Como não há ponto de suspensão, nada se intercala, e as cinco operações são atômicas por construção.
+
+Em banco relacional o mesmo resultado vem de uma operação só, condição e mutação juntas:
+
+```sql
+UPDATE stock SET reserved = reserved + :qty
+ WHERE sku = :sku AND (on_hand - safety_stock - reserved) >= :qty;
+```
+
+Verificando as linhas afetadas: 1 reservou, 0 não tinha estoque disponível.
+
+**O limite da técnica, e ele é importante.** A garantia vale enquanto o estado for in-process. No momento em que qualquer `await` entrar naquela função, seja uma chamada de rede, um driver de banco ou uma leitura de arquivo, a atomicidade desaparece e o teste de concorrência pode continuar passando por sorte de escalonamento. Com banco cliente-servidor, quem serializa passa a ser o lock de linha da transação, e essa regra deixa de precisar existir.
+
+Por isso `tests/concurrency.test.ts` tem dois casos lado a lado: a implementação real, que aceita exatamente as unidades disponíveis sob 100 requisições concorrentes, e uma versão ingênua escrita no próprio arquivo de teste, idêntica exceto por um `await` entre a leitura e a escrita, que causa overselling. A diferença entre passar e falhar é uma linha, e ter as duas no mesmo arquivo transforma a afirmação em demonstração.
+
+**Validação em duas passadas.** Com N itens, o checkout valida todos antes de mutar qualquer um. Isso é o que torna o all-or-nothing possível sem rollback manual: se a segunda linha não tem estoque, nada foi alterado ainda.
+
+Uma consequência que só apareceu ao escrever o teste: SKU repetido no mesmo pedido furava essa garantia, porque a validação conferia cada item contra o mesmo nível original sem somar as quantidades. Resolvi de duas formas ao mesmo tempo. SKU duplicado passou a ser rejeitado com 422, porque `items: [{A, 6}, {A, 6}]` é payload malformado do cliente e não pedido de 12 unidades, e somar silenciosamente esconderia um bug de quem consome a API. E a validação passou a operar sobre quantidades agregadas por SKU, que é o que restaura a garantia estruturalmente, em vez de depender de uma checagem que alguém pode remover depois.
+
+## Idempotência
+
+Três camadas, porque cada uma protege contra um problema diferente e nenhuma cobre a das outras.
+
+**Na borda HTTP**, o header `Idempotency-Key` com escopo por `customerId`, protegendo contra duplo clique e retry do cliente. Junto com a chave eu guardo um fingerprint do corpo. Replay com o mesmo corpo devolve 202 idêntico, com o mesmo `orderId`. Mesma chave com corpo diferente devolve 422, porque isso é erro do cliente e não pode virar uma compra silenciosamente errada.
+
+**No consumo da mensagem**, dedup por `eventId` combinado com o número da tentativa, porque a entrega é ao menos uma vez por natureza. O relay pode publicar duas vezes se cair entre publicar e marcar, e isso é aceitável: reentrega o worker resolve, perda de evento não. O número da tentativa entra na chave porque o retry agendado é entrega nova legítima, e dedup só por `eventId` bloquearia o próprio retry.
+
+**Na chamada ao ERP**, o `orderId` como chave natural, para que um retry do worker não fature o mesmo pedido duas vezes.
+
+**Falha de negócio não grava a chave.** Se o checkout foi rejeitado por falta de estoque, a `Idempotency-Key` continua livre. Queimá-la bloquearia o cliente por 24 horas de tentar de novo uma compra que ele tem todo direito de tentar. Idempotência existe para evitar efeito duplicado, não para punir tentativa.
+
+O registro de idempotência é gravado apenas no fim de um checkout bem-sucedido, e isso é seguro exatamente porque a seção crítica é síncrona: não existe janela em que outra requisição observe a chave num estado intermediário. Num banco cliente-servidor, com duas transações concorrentes na mesma chave, essa janela existiria e seria preciso um estado `IN_FLIGHT` respondido com 409.
+
+## Outbox e a ordem de escrita
+
+Gravar o pedido e publicar o evento são duas operações que podem falhar de forma independente, e cada ordem ingênua produz um defeito diferente.
+
+Publicar antes de gravar gera **mensagem fantasma**: o worker recebe um evento de um pedido que não existe. É o pior dos dois para diagnosticar, porque não sobra registro de onde partir.
+
+Publicar depois, fora de qualquer garantia, gera **pedido fantasma**: o pedido fica em `PENDING` e ninguém vai processá-lo, porque a publicação falhou. O cliente espera uma confirmação que nunca chega.
+
+O outbox elimina os dois. O evento é gravado junto com o pedido e a reserva, na mesma seção crítica, então quando o 202 sai a intenção já está durável. Um relay lê a tabela e publica depois. Se o relay cair, a mensagem sai quando ele voltar. O preço é entrega duplicada eventual, que a dedup do worker já resolve.
+
+A ordem dentro do relay também importa: publica primeiro, marca como publicado depois. Se marcasse antes e o publish falhasse, o evento se perderia para sempre. Como a fila deste projeto é um array em memória e nunca falha no publish, escrevi um teste com uma fila cujo `publish` lança, para que a ordem não possa ser invertida por acidente num refactor futuro.
+
+## Resiliência do checkout
+
+A jornada do cliente não pode ficar amarrada ao faturamento no ERP, que é a operação lenta. `POST /checkout` responde 202 com o `orderId` e um header `Location` apontando para o recurso de status. O faturamento acontece no worker.
+
+O retry classifica o erro antes de decidir. Timeout e 5xx são transitórios e valem nova tentativa. Erro de validação é permanente e vai direto para `FAILED`, sem gastar tentativa, porque repetir uma requisição inválida só desperdiça janela.
+
+**O orçamento de retry é derivado do TTL da reserva, e fica abaixo dele.** A reserva expira em 15 minutos, e a expiração existe para que estoque não fique preso indefinidamente numa compra que nunca se resolveu. Se o backoff pudesse ultrapassar esse prazo, a expiração liberaria estoque de um pedido que o worker ainda está faturando, e um faturamento bem-sucedido depois disso significaria vender sem reserva. O orçamento total é metade do TTL, e um teste assevera que a soma dos backoffs cabe dentro dele.
+
+**A expiração em si não está implementada.** O TTL é gravado em `expiresAt` e o domínio tem `isExpired`, junto com um `heldExpiringBefore` no store, mas nenhum caminho de produção os consulta: hoje a reserva só sai de `HELD` pelo worker. A consequência é que uma reserva órfã, de um evento que nunca chegou ao worker, ficaria presa. A limitação está na tabela abaixo, e a relação entre orçamento de retry e TTL continua valendo como decisão de desenho, para que a expiração possa entrar depois sem reabrir a corrida.
+
+Falha definitiva compensa: a reserva vai para `RELEASED`, o estoque volta, e o evento fica na DLQ com o motivo registrado.
+
+**Quem é dono do quê.** Na confirmação, apenas `reserved` é decrementado. O `onHand` nunca é alterado por este serviço, porque ele pertence ao ERP e a próxima sincronização o sobrescreveria, o que contaria a venda duas vezes. Existe uma janela entre a nossa confirmação e o ERP refletir a baixa, e é exatamente ela que o `safetyStock` cobre.
+
+## Cache da vitrine
+
+Cache-aside, com quatro comportamentos no mesmo `getOrSet`.
+
+**Single-flight por chave.** N misses concorrentes na mesma chave compartilham uma execução do loader. Sem isso, a expiração de uma chave popular vira um pico de chamadas simultâneas à origem, que é o problema que o cache deveria estar resolvendo.
+
+**Jitter no TTL.** Chaves gravadas juntas expirariam juntas, e um pico de tráfego viraria um pico de misses sincronizados.
+
+**Fallback para valor stale.** Se a origem falha e existe valor antigo, sirvo o antigo e conto a degradação. Vitrine respondendo com dado de cinco minutos atrás é melhor que vitrine respondendo 500. O que não cai nesse fallback é o checkout: ali a leitura é contra a fonte, e se ela não responde a compra falha explicitamente.
+
+**Medição da idade real.** O histogram `cache_age_seconds` observa a idade do valor no momento do hit, não o TTL configurado. Essa é a métrica que responde a pergunta que importa: melhorei performance às custas de entregar informação velha? Hit ratio subindo com idade estável é ganho real. Hit ratio subindo com idade junto é performance comprada com dado desatualizado.
+
+**Disponibilidade em faixa, nunca número exato.** A vitrine devolve `OUT_OF_STOCK`, `LAST_UNITS`, `LOW` ou `AVAILABLE`. A faixa muda muito menos que a contagem, então um TTL curto acerta quase sempre, e o cliente recebe a informação que de fato usa para decidir. Saber que restam 47 unidades em vez de 48 não muda o comportamento de ninguém.
+
+## Observabilidade
+
+**Regra de cardinalidade.** `sku`, `orderId` e `customerId` nunca aparecem como label de métrica, só como campo de log. Um catálogo de 20 mil SKUs como label geraria 20 mil séries temporais por métrica, e o problema deixaria de ser o dashboard e passaria a ser a fatura. Alta cardinalidade vive no log, que é indexado de outra forma.
+
+**Alerta em sintoma, não em causa.** Queda no cache hit ratio é sinal para investigar, não motivo para acordar alguém.
+
+O alerta que eu configuraria primeiro é a **idade da mensagem mais antiga na fila**, não a profundidade. Fila grande que drena rápido não é incidente; fila pequena e parada é. Profundidade alta durante um pico de vendas é o sistema funcionando.
+
+Depois: qualquer item na DLQ, pedido em `PROCESSING` além do orçamento de retry, e taxa de erro 5xx acima do limiar.
+
+**O indicador antecedente** é `checkout_requests_total{outcome="no_stock"}`. Um pico nele significa que a vitrine está prometendo o que não existe, ou seja, dado velho chegando ao cliente, e isso aparece antes de qualquer reclamação abrir chamado. É o alerta que responde diretamente ao pedido de detectar furo de estoque antes do cliente perceber.
+
+**Runbook: pedido preso em PROCESSING.**
+
+1. Ver `dlq_depth`. Se estiver acima de zero, o pedido falhou de forma definitiva e a compensação já devolveu o estoque. O motivo está registrado na entrada da DLQ.
+2. Se a DLQ estiver vazia, ver `erp_calls_total{outcome}`. Uma taxa alta de `transient_error` indica que o ERP está degradado e os pedidos estão em backoff, não presos.
+3. Buscar o `correlationId` do pedido no log. Ele atravessa a requisição HTTP, a gravação na outbox e cada tentativa do worker, então a linha diz em qual tentativa parou e por quê.
+4. Ver `queue_depth` e `outbox_pending`. Outbox crescendo com fila vazia significa que o relay parou; fila crescendo com worker parado é o inverso.
+5. Se o pedido estiver em `PROCESSING` há mais tempo que o orçamento de retry, e não estiver na DLQ, isso indica bug e não operação normal: o orçamento existe justamente para tornar esse estado impossível.
 
 ## Limitações (fora de escopo, com o equivalente de produção)
 
@@ -167,15 +274,35 @@ curl -s -X POST http://localhost:3000/_test/erp-config \
 | Carrinho | serviço próprio ou sessão no front |
 | Front-end | vitrine consumindo esta API |
 | Deploy | container + orquestrador com healthcheck em `/health` |
-| Banco de dados | Postgres; cada operação no `Map` tem o SQL equivalente registrado aqui |
+| Banco de dados | Postgres com o mesmo `UPDATE` condicional dentro de transação; o mecanismo é idêntico, muda quem garante a atomicidade |
 | Docker | imagem Node slim multi-stage |
-| Redis | cache distribuído no lugar do `Map` de cache em processo |
-| OpenTelemetry | traces distribuídos; aqui só `correlationId` + métricas Prometheus |
+| Redis | cache distribuído no lugar do `Map` de cache em processo; L1 em processo mais L2 compartilhado, com CDN na frente do que é estático |
+| OpenTelemetry | traces distribuídos com `traceparent` do W3C propagado no envelope da mensagem, para o trace não morrer no 202 e o span do worker se ligar ao trace da requisição original |
 | ORM / migração | SQL versionado por migração |
-| Sincronizador com o ERP | CDC ou polling incremental alimentando réplica de leitura |
+| Sincronizador com o ERP | polling incremental com keyset em `(updated_at, id)`, cursor com janela de sobreposição e teto de tempo por query |
 | Multi-tenant | isolamento por schema ou por linha com `tenant_id` |
-| Circuit breaker no cliente do ERP | Breaker de três estados abrindo por taxa de erro numa janela deslizante, com half-open para sondar a recuperação |
-| Rate limit | Na borda: gateway, CDN ou load balancer, com contador compartilhado |
+| Fila em processo, drenada por chamada explícita | fila de comando gerenciada, SQS ou RabbitMQ, com visibility timeout, DLQ nativa e o worker em processo separado. Ver a nota sobre Kafka logo abaixo da tabela |
+| Expiração de reserva não aplicada | verificação preguiçosa na própria transação de checkout usando `isExpired`, mais job periódico varrendo `heldExpiringBefore`. O domínio e o store já existem; falta o gatilho |
+| Set de dedup de eventos sem expiração | tabela com TTL, ou cache com limite de tamanho. Num processo de vida curta o crescimento é irrelevante |
+| Paginação fatiando o catálogo em memória | paginação na consulta. Com 20 mil SKUs, materializar tudo por requisição seria varredura completa; aqui o cache mascara o custo |
+| Catálogo e disponibilidade com o mesmo TTL | políticas separadas: catálogo em minutos com invalidação por evento, disponibilidade em segundos sem invalidação. Invalidar disponibilidade a cada venda gera custo proporcional ao sucesso |
+| Circuit breaker no cliente do ERP | breaker de três estados abrindo por taxa de erro numa janela deslizante, com half-open para sondar a recuperação |
+| Rate limit | na borda: gateway, CDN ou load balancer, com contador compartilhado |
+
+### Por que fila de comando e não Kafka
+
+O faturamento é um **comando**: fature este pedido. Ele tem um dono, é consumido uma vez e some. Isso é fila de trabalho, com consumidores competindo pela mesma mensagem, ack por item, visibility timeout e DLQ nativa. SQS e RabbitMQ entregam isso com o que já vem pronto.
+
+Kafka é um log distribuído, não uma fila. A mensagem não é consumida e removida: ela fica retida por tempo ou tamanho, e cada consumidor caminha por um offset próprio. Isso resolve outro problema, que é **distribuir o mesmo fato para vários interessados independentes**, com replay a partir de qualquer ponto e ordem garantida dentro da partição.
+
+Neste desenho o `order.placed` tem um consumidor só. O log passaria a valer o custo se fiscal, antifraude, analytics e notificação precisassem reagir ao mesmo evento sem se conhecerem: cada um com seu consumer group, sem o produtor saber quantos existem, e com um consumidor novo podendo reprocessar o histórico inteiro para se construir do zero.
+
+Duas consequências práticas de escolher Kafka aqui pesariam contra:
+
+- **DLQ não é nativa.** Em Kafka ela é um tópico que você constrói e opera, junto com a política de retry. No SQS é configuração.
+- **Retry por mensagem é desconfortável.** O consumo avança por offset, então uma mensagem envenenada trava a partição até ser resolvida ou pulada. O backoff individual que este worker faz com um simples reagendamento viraria decisão de arquitetura.
+
+E o que Kafka daria e eu não preciso: ordenação por chave. Como o estoque vive no store e não é derivado da ordem das mensagens, processar dois eventos do mesmo SKU fora de ordem não muda o resultado final. Se o estoque fosse uma projeção construída a partir do stream, a ordenação viraria requisito e o log seria a escolha certa.
 
 ## Circuit breaker e rate limit: por que um fica de fora e o outro é evolução
 
@@ -189,7 +316,7 @@ O que este serviço faz contra sobrecarga é outra coisa, e já está implementa
 
 Rate limit resolveria abuso e proteção de cota, que são problemas de borda e não estão no escopo destes três problemas.
 
-### Circuit breaker é evolução real, e faltou por prazo
+### Circuit breaker é evolução real, e faltou por escopo
 
 Diferente do rate limit, o breaker pertence a este serviço, no cliente do ERP. Ficou de fora por escopo, não por não caber no desenho.
 
@@ -310,7 +437,7 @@ dlq_depth 1
 - `AppDeps.container` é obrigatório, sem default interno: o composition root vive fora da camada HTTP, e produção e testes montam o app pelo MESMO caminho, `buildApp({ container: buildContainer() })`. O gancho de log para bug do handler da fila entra na inscrição (`subscribe(handler, onError)`), não na construção da fila — o container não sabe de log.
 - SKU duplicado em `items` é 422 com type próprio, não soma implícita: duplicata é payload malformado do cliente, e somar em silêncio mascararia o bug de quem monta o carrinho — a intenção legítima se expressa num item só com qty maior. Ainda assim a validação opera sobre o agregado por SKU, então a garantia all-or-nothing do estoque não depende desse check de contrato.
 - Dedup do worker por `eventId:tentativa`: dedup só por `eventId` bloquearia o próprio retry agendado, que é entrega nova legítima. O `Set` de dedup cresce sem limite; em produção seria uma tabela com TTL ou um cache com limite — num processo de vida curta como este PoC, o crescimento é irrelevante.
-- Orçamento total de retry = metade do `RESERVATION_TTL_MS`, derivado da constante (nunca escrito à parte): o backoff exponencial d + 2d cabe inteiro no orçamento, então o sweeper nunca libera estoque de pedido ainda em faturamento.
+- Orçamento total de retry = metade do `RESERVATION_TTL_MS`, derivado da constante (nunca escrito à parte): o backoff exponencial d + 2d cabe inteiro no orçamento. A relação é o que permite a expiração de reserva entrar depois sem reabrir a corrida entre expirar e faturar — hoje a expiração não roda, como registrado nas limitações.
 - O ERP fake devolve `Result` tipado em vez de lançar, com `random` e `sleep` injetáveis e um único roll por chamada com faixas contíguas: o worker trata os dois sabores de falha exaustivamente e os testes são determinísticos, sem esperar relógio de parede.
 - `queue_depth` mede só o que está pronto para entrega (`readyDepth`): mensagem em backoff agendado não é acúmulo e não deve disparar alerta. `outbox_pending` vigia o que o relay ainda não publicou, para excedente do lote não acumular em silêncio.
 - Nos testes o app sobe com `startWorker: false` e os próprios testes dirigem `relayOutbox` e `drain` com clock fake; os `setInterval` reais existem só no processo de verdade e morrem no `onClose`.
