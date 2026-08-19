@@ -26,6 +26,9 @@ Endpoints desta fatia: `GET /health`, `GET /metrics`, `GET /docs` (OpenAPI em `/
 - `npm run typecheck` cobre `src/` (o `rootDir`); os testes são exercitados pelo vitest em execução, sem segundo tsconfig.
 - `disableRequestLogging` foi trocado pela forma nova `logController: new LogController({ disableRequestLogging: true })` porque o fastify 5.12 deprecou a opção de topo (FSTDEP023); o efeito é o mesmo e o log de acesso é o nosso.
 - Dois fallbacks defensivos em `problem.ts` (`issue.message ?? 'invalid value'` e `STATUS_CODES[...] ?? 'Client Error'`) ficam contados como branch não coberto em vez de mascarados com `c8 ignore`: os limiares passam sem isso e o número fica honesto.
+- A tradução de outcome de domínio em status HTTP acontece só na rota de checkout: o caso de uso devolve um union (`ACCEPTED`, `REPLAY`, `PAYLOAD_MISMATCH`, `UNKNOWN_SKU`, `NO_STOCK`) e não conhece HTTP. Cada erro tem `type` próprio em `https://casecellshop.dev/problems/*`.
+- `AppDeps.container` é opcional com default `buildContainer()`: `buildApp()` sem deps continua válido para dev e para os testes de gating; `main.ts` passa o container explicitamente.
+- SKU duplicado em `items` é 422 com type próprio, não soma implícita: duplicata é payload malformado do cliente, e somar em silêncio mascararia o bug de quem monta o carrinho — a intenção legítima se expressa num item só com qty maior. Ainda assim a validação opera sobre o agregado por SKU, então a garantia all-or-nothing do estoque não depende desse check de contrato.
 
 ## Limitações (fora de escopo, com o equivalente de produção)
 
